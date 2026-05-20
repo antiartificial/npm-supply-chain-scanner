@@ -1,0 +1,92 @@
+# Copy-paste this into any repo's .github/workflows/supply-chain.yml
+# No external dependencies - self-contained single-file CI scan.
+
+name: Supply Chain Scan
+
+on:
+  pull_request:
+    paths:
+      - "package.json"
+      - "package-lock.json"
+  push:
+    branches: [main]
+    paths:
+      - "package.json"
+      - "package-lock.json"
+  # Run weekly even without changes
+  schedule:
+    - cron: "0 9 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: npm supply chain check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Lockfile enforcement
+        run: npm ci --ignore-scripts
+
+      - name: npm audit
+        run: npm audit --audit-level=high
+
+      - name: Check dependency ages
+        run: |
+          MIN_AGE_DAYS=60
+          echo "Checking that all dependencies are at least $MIN_AGE_DAYS days old..."
+          FAILURES=0
+          for PKG in $(node -e "
+            const lock = require('./package-lock.json');
+            const pkgs = lock.packages || {};
+            Object.entries(pkgs).forEach(([p, info]) => {
+              if (p && !p.includes('node_modules/node_modules')) {
+                const name = p.replace('node_modules/', '');
+                if (name) console.log(name);
+              }
+            });
+          "); do
+            CREATED=$(curl -sf "https://registry.npmjs.org/$PKG" | node -e "
+              let d=''; process.stdin.on('data',c=>d+=c);
+              process.stdin.on('end',()=>{
+                try { console.log(JSON.parse(d).time.created); }
+                catch { console.log(''); }
+              });
+            " 2>/dev/null) || true
+
+            if [ -n "$CREATED" ]; then
+              AGE=$(( ($(date +%s) - $(date -d "$CREATED" +%s 2>/dev/null || date -jf "%Y-%m-%dT%H:%M:%S" "${CREATED%%.*}" +%s 2>/dev/null || echo 0)) / 86400 ))
+              if [ "$AGE" -lt "$MIN_AGE_DAYS" ] && [ "$AGE" -gt 0 ]; then
+                echo "::warning::$PKG is only $AGE days old (min: $MIN_AGE_DAYS)"
+                FAILURES=$((FAILURES + 1))
+              fi
+            fi
+          done
+          if [ "$FAILURES" -gt 0 ]; then
+            echo "::error::$FAILURES packages are younger than $MIN_AGE_DAYS days"
+            exit 1
+          fi
+          echo "All packages pass age check."
+
+      - name: Lifecycle script audit
+        run: |
+          RISKY=0
+          for pkg in node_modules/*/package.json node_modules/@*/*/package.json; do
+            [ -f "$pkg" ] || continue
+            RESULT=$(node -e "
+              const p=require('./$pkg');
+              const s=['preinstall','install','postinstall'];
+              const found=s.filter(k=>p.scripts?.[k]);
+              if(found.length) console.log(p.name+': '+found.join(', '));
+            " 2>/dev/null) || true
+            if [ -n "$RESULT" ]; then
+              echo "::warning::$RESULT"
+              RISKY=$((RISKY+1))
+            fi
+          done
+          echo "Found $RISKY packages with install lifecycle scripts"

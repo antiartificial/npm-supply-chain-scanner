@@ -1,0 +1,22 @@
+# Recommended .npmrc for supply chain hardening.
+# Copy to your project root or ~/.npmrc
+
+# Disable lifecycle scripts by default during install.
+# Re-enable selectively with --ignore-scripts=false or per-package overrides.
+ignore-scripts=true
+
+# Use the official registry
+registry=https://registry.npmjs.org/
+
+# Enforce exact versions (no ^ or ~ drift)
+save-exact=true
+
+# Require package-lock.json to be in sync
+package-lock=true
+
+# Audit on every install
+audit=true
+audit-level=high
+
+# Prevent accidental publishes
+private=true

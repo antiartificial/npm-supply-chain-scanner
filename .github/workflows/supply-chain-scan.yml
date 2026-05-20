@@ -1,0 +1,144 @@
+# Reusable GitHub Actions workflow for npm supply chain scanning.
+#
+# Usage in your repo's .github/workflows/ci.yml:
+#
+#   jobs:
+#     supply-chain:
+#       uses: <your-org>/npm-supply-chain-scanner/.github/workflows/supply-chain-scan.yml@main
+#       secrets:
+#         SOCKET_API_KEY: ${{ secrets.SOCKET_API_KEY }}  # optional
+#       with:
+#         audit-level: high
+#         min-age-days: 60
+#         strict: false
+#
+# Or inline (copy this job into your workflow):
+
+name: Supply Chain Scan
+
+on:
+  workflow_call:
+    inputs:
+      audit-level:
+        description: "npm audit severity threshold (low, moderate, high, critical)"
+        type: string
+        default: "high"
+      min-age-days:
+        description: "Flag packages younger than this many days"
+        type: number
+        default: 60
+      strict:
+        description: "Fail on medium-severity findings too"
+        type: boolean
+        default: false
+      node-version:
+        description: "Node.js version to use"
+        type: string
+        default: "20"
+    secrets:
+      SOCKET_API_KEY:
+        required: false
+
+jobs:
+  quick-scan:
+    name: Quick Scan (lockfile, audit, scripts)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Verify lockfile exists
+        run: |
+          if [ ! -f package-lock.json ]; then
+            echo "::error::No package-lock.json found. Lockfile required for supply chain safety."
+            exit 1
+          fi
+
+      - name: Install with lockfile enforcement
+        run: npm ci --ignore-scripts
+
+      - name: npm audit
+        run: npm audit --audit-level=${{ inputs.audit-level }}
+
+      - name: Scan for lifecycle scripts
+        run: |
+          echo "Checking for install lifecycle scripts in dependencies..."
+          FOUND=0
+          for pkg in node_modules/*/package.json; do
+            SCRIPTS=$(node -e "
+              const p = require('./$pkg');
+              const risky = ['preinstall','install','postinstall','preuninstall','postuninstall']
+                .filter(k => p.scripts?.[k]);
+              if (risky.length) console.log(p.name + ': ' + risky.join(', '));
+            " 2>/dev/null) || true
+            if [ -n "$SCRIPTS" ]; then
+              echo "::warning::Lifecycle script found: $SCRIPTS"
+              FOUND=$((FOUND + 1))
+            fi
+          done
+          echo "Found $FOUND packages with lifecycle scripts"
+
+  deep-scan:
+    name: Deep Scan (registry metadata, Socket.dev)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Checkout scanner
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/npm-supply-chain-scanner
+          path: .scanner
+          ref: main
+
+      - name: Run deep scan
+        env:
+          SOCKET_API_KEY: ${{ secrets.SOCKET_API_KEY }}
+        run: |
+          STRICT_FLAG=""
+          if [ "${{ inputs.strict }}" = "true" ]; then
+            STRICT_FLAG="--strict"
+          fi
+          node .scanner/scan-deep.mjs . \
+            --min-age-days=${{ inputs.min-age-days }} \
+            $STRICT_FLAG
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: supply-chain-report
+          path: .supply-chain-report.json
+          retention-days: 30
+
+      - name: Annotate PR with findings
+        if: always() && github.event_name == 'pull_request'
+        run: |
+          if [ -f .supply-chain-report.json ]; then
+            CRITICAL=$(node -e "const r=require('./.supply-chain-report.json'); console.log(r.summary.critical)")
+            HIGH=$(node -e "const r=require('./.supply-chain-report.json'); console.log(r.summary.high)")
+            MEDIUM=$(node -e "const r=require('./.supply-chain-report.json'); console.log(r.summary.medium)")
+            CLEAN=$(node -e "const r=require('./.supply-chain-report.json'); console.log(r.summary.clean)")
+            TOTAL=$(node -e "const r=require('./.supply-chain-report.json'); console.log(r.totalDependencies)")
+
+            BODY="## Supply Chain Scan Results\n\n"
+            BODY+="| Metric | Count |\n|--------|-------|\n"
+            BODY+="| Total scanned | $TOTAL |\n"
+            BODY+="| Critical | $CRITICAL |\n"
+            BODY+="| High | $HIGH |\n"
+            BODY+="| Medium | $MEDIUM |\n"
+            BODY+="| Clean | $CLEAN |\n"
+
+            if [ "$CRITICAL" -gt 0 ] || [ "$HIGH" -gt 0 ]; then
+              BODY+="\n> **Action required:** Critical or high severity supply chain risks detected."
+            fi
+
+            echo -e "$BODY" >> $GITHUB_STEP_SUMMARY
+          fi
